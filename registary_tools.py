@@ -1,5 +1,6 @@
-import time
 import os
+import re
+import difflib
 import logging
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -31,6 +32,12 @@ TYPE_ALIASES = {
 }
 
 LABEL = {"IPO": "Mainboard", "SME": "SME"}
+
+# Markers the system prompt keys off. Defined once so the tool output and the
+# prompt can't drift apart.
+NOT_IN_REGISTRY = "NOT_IN_REGISTRY"
+DATA_UNAVAILABLE = "DATA_UNAVAILABLE"
+SEARCH_UNAVAILABLE = "SEARCH_UNAVAILABLE"
 
 _tavily = None
 
@@ -67,6 +74,12 @@ def _slim(r: dict) -> dict:
         "min_application": r["min_application"],
         "gmp": r["gmp"],
         "gmp_percent": r["gmp_percent"],
+        "issue_size_cr": r.get("issue_size_cr"),
+        "subscription_times": r.get("subscription_times"),
+        "allotment_date": r.get("allotment_date"),
+        "listing_date": r.get("listing_date"),
+        "listed_price": r.get("listed_price"),
+        "listing_gain_pct": r.get("listing_gain_pct"),
         "url": r["url"],
     }
 
@@ -141,16 +154,19 @@ def _all_ipos(ipo_type: str = "all") -> list[dict]:
     nxt_y = today.year + 1 if today.month == 12 else today.year
 
     merged: dict[int, dict] = {}
+    errors: list[Exception] = []
     for month, year in ((today.month, today.year), (nxt_m, nxt_y)):
         try:
             for r in get_rows(seg, month=month, year=year):
                 merged[r["id"]] = r
         except Exception as e:
-            # One month failing shouldn't blank the whole answer.
-            return (
-                f"DATA_UNAVAILABLE: could not read the IPO source ({type(e).__name__}: {e}).",
-            )
+            # One month failing shouldn't blank the whole answer: log and
+            # carry on with the other month.
+            log.warning("report read failed for %s/%s: %s", month, year, e)
+            errors.append(e)
     if not merged:
+        if errors:
+            raise errors[0]
         raise RuntimeError("no data returned for either month")
     rows = [_slim(r) for r in merged.values()]
     log.info("_all_ipos returning %s rows for ipo_type=%s", len(rows), ipo_type)
@@ -159,9 +175,53 @@ def _all_ipos(ipo_type: str = "all") -> list[dict]:
 
 def _fail(e: Exception):
     return (
-        f"DATA_UNAVAILABLE: could not read the IPO source ({type(e).__name__}: {e}). "
-        "Tell the user the data source is unreachable. Do not invent IPO names or dates."
+        f"{DATA_UNAVAILABLE}: the live register could not be read ({type(e).__name__}: {e}). "
+        "Call web_search to answer instead. Tell the user the live source is down and "
+        "that web figures may be out of date. Do not invent IPO names or dates."
     )
+
+
+# Words that differ between how people type a name and how the register stores it.
+_NOISE = re.compile(r"\b(ltd|limited|pvt|private|ipo|sme|the|co|company|inc)\b")
+
+
+def _norm_name(s: str | None) -> str:
+    """'Ardee Industries Ltd.' -> 'ardee industries'."""
+    s = re.sub(r"[^a-z0-9 ]+", " ", (s or "").lower())
+    return " ".join(_NOISE.sub(" ", s).split())
+
+
+def _match(name: str, rows: list[dict]) -> list[dict]:
+    """Substring either way on normalised names, then a fuzzy pass for typos."""
+    needle = _norm_name(name)
+    if not needle:
+        return []
+    hits = []
+    for r in rows:
+        hay = _norm_name(r["name"])
+        if hay and (needle in hay or hay in needle):
+            hits.append(r)
+    if hits:
+        return hits
+    by_name = {_norm_name(r["name"]): r for r in rows if r["name"]}
+    close = difflib.get_close_matches(needle, list(by_name), n=3, cutoff=0.75)
+    return [by_name[c] for c in close]
+
+
+def _search(query: str, max_results: int = 5) -> dict:
+    """Plain Tavily call shared by web_search and find_ipo_by_name. Raises on failure."""
+    raw = _tavily_client().search(query, max_results=max_results, include_answer=True)
+    return {
+        "answer": raw.get("answer"),
+        "results": [
+            {
+                "title": r.get("title"),
+                "url": r.get("url"),
+                "snippet": (r.get("content") or "")[:600],
+            }
+            for r in (raw.get("results") or [])
+        ],
+    }
 
 
 _TYPE_DOC = """
@@ -266,56 +326,79 @@ def calculate_ipo_listing_gain(
 
 @tool
 def find_ipo_by_name(name: str, ipo_type: str = "all") -> list[dict] | str:
-    """Look up a specific IPO by company name or partial name (case-insensitive).
+    """Look up a specific IPO by company name or partial name (case-insensitive,
+    tolerant of 'Ltd'/'Limited' and small typos).
 
     Use when the user names a company rather than asking for a list.
     Leave ipo_type as "all" unless the user restricted the segment.
+
+    The live register only covers IPOs around the current and next month. If the
+    company isn't there, this tool searches the web itself and returns those
+    results with status NOT_IN_REGISTRY.
     """
     log.info("find_ipo_by_name called name=%s ipo_type=%s", name, ipo_type)
     try:
-        needle = name.strip().lower()
-        rows = [r for r in _all_ipos(ipo_type) if needle in (r["name"] or "").lower()]
+        rows = _match(name, _all_ipos(ipo_type))
     except Exception as e:
         log.exception("find_ipo_by_name failed name=%s ipo_type=%s", name, ipo_type)
         return _fail(e)
-    if not rows:
-        return f"No IPO found matching '{name}'. Do not guess -- say it was not found."
-    rows.sort(key=lambda r: r["open_date"] or "", reverse=True)
-    return rows[:10]
+    if rows:
+        rows.sort(key=lambda r: r["open_date"] or "", reverse=True)
+        return rows[:10]
+
+    # Deterministic fallback: a miss goes to the web here, in code, instead of
+    # hoping the model decides to call web_search on its own.
+    query = f"{name} IPO India price band dates GMP"
+    log.info("find_ipo_by_name: %r not in register, falling back to web", name)
+    try:
+        web = _search(query)
+    except Exception as e:
+        log.warning("fallback web search failed for %r: %s", name, e)
+        return (
+            f"{NOT_IN_REGISTRY}: '{name}' is not in the live register and web search "
+            f"failed ({type(e).__name__}). Tell the user it was not found. Do not guess."
+        )
+    return {
+        "status": NOT_IN_REGISTRY,
+        "note": (
+            "Not in the live register (it covers only IPOs around the current and next "
+            "month). The results below are from a web search: label figures as "
+            "web-sourced and possibly out of date, and link each source. If a result "
+            "gives the exact name of an IPO that should be in the current window, you "
+            "may call find_ipo_by_name again with that name."
+        ),
+        "query": query,
+        **web,
+    }
 
 
 @tool
 def web_search(query: str, max_results: int = 5) -> dict | str:
-    """Search the web for IPO information the other tools do not hold.
+    """Search the web (Tavily) for IPO information.
 
-    USE FOR: what the company does, sector, financials, DRHP detail, promoter
-    background, analyst reviews, allotment announcements, listing-day news.
+    USE WHEN:
+    - A registry tool returned DATA_UNAVAILABLE.
+    - A field you need is null in the registry result (e.g. issue_size_cr).
+    - The question needs something the registry tools don't hold: what the
+      company does, sector, financials, DRHP detail, promoters, anchor
+      investors, reviews, allotment or listing-day news, or IPOs outside the
+      current window.
 
-    DO NOT USE FOR: dates, GMP, cap price, lot size, minimum application,
-    subscription, issue size. The other tools are authoritative for those and
-    web pages are frequently stale.
+    For dates, GMP, price, lot size, issue size and subscription, prefer the
+    registry tools' values whenever they have the IPO -- web pages are often
+    stale. If you do use web figures for these, say they come from the web.
 
-    Attribute and link every claim taken from results.
+    Cite the URL for every claim you take from the results.
     """
+    log.info("web_search called query=%s", query)
     try:
-        raw = _tavily_client().search(
-            query, max_results=max_results, include_answer=True
-        )
+        return _search(query, max_results=max_results)
     except Exception as e:
-        raise
-        return f"SEARCH_UNAVAILABLE: {type(e).__name__}: {e}. Answer from the IPO tools and say search failed."
-
-    return {
-        "answer": raw.get("answer"),
-        "results": [
-            {
-                "title": r.get("title"),
-                "url": r.get("url"),
-                "snippet": (r.get("content") or "")[:600],
-            }
-            for r in (raw.get("results") or [])
-        ],
-    }
+        log.warning("web_search failed: %s", e)
+        return (
+            f"{SEARCH_UNAVAILABLE}: {type(e).__name__}: {e}. Answer from the IPO "
+            "tools' results and tell the user web search failed."
+        )
 
 
 def _word(ipo_type: str) -> str:
@@ -328,13 +411,13 @@ def _word(ipo_type: str) -> str:
 
 
 # Append the shared type note to each tool's spec rather than repeating it.
+# Only the tools that actually take an ipo_type argument -- describing it on
+# web_search or the calculator just confuses the model.
 for _t in (
     get_open_ipos,
     get_upcoming_ipos,
     get_recently_closed_ipos,
     find_ipo_by_name,
-    calculate_ipo_listing_gain,
-    web_search,
 ):
     _t.description = (_t.description or "").rstrip() + "\n" + _TYPE_DOC
 

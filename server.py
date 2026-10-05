@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 from datetime import date
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain.agents import create_agent
+from langchain.agents.middleware import ModelRequest, dynamic_prompt
 from pydantic import BaseModel
 
 
@@ -37,7 +39,9 @@ except ImportError:
 # every deadline the model computes would drift with it.
 
 
-def dated_prompt() -> str:
+@dynamic_prompt
+def dated_prompt(request: ModelRequest) -> str:
+    # Runs before every model call, so the date is always today's.
     return (
         f"{SYSTEM_PROMPT}\n\n"
         f"Today's date is {ist_today():%A, %d %B %Y} (IST). "
@@ -46,9 +50,12 @@ def dated_prompt() -> str:
 
 
 AGENT = create_agent(
-    model=ChatOpenAI(model="gpt-4o-mini", temperature=0.5, streaming=True),
+    # temperature 0: tool routing should be consistent, not creative.
+    model=ChatOpenAI(
+        model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0, streaming=True
+    ),
     tools=IPO_TOOLS,
-    system_prompt=dated_prompt(),
+    middleware=[dated_prompt],
     checkpointer=InMemorySaver(),
 )
 

@@ -162,7 +162,9 @@ def parse_row(row: dict) -> dict:
     listing_dt = _iso(row.get("~Str_Listing") or row.get("~Srt_Listing"))
 
     today = ist_today()
-    if open_dt and today < open_dt:
+    # No open date = announced but not scheduled. Without this branch such rows
+    # fell through to "open" with no close date, which broke every sort.
+    if open_dt is None or today < open_dt:
         status = "upcoming"
     elif close_dt and today > close_dt:
         status = "closed"
