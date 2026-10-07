@@ -94,13 +94,16 @@ async def board(type: str = "all"):
 
     open_rows = sorted(
         (r for r in rows if r["status"] == "open"),
-        key=lambda r: r["days_until_close"],
+        key=lambda r: (
+            r["days_until_close"] if r["days_until_close"] is not None else 99
+        ),
     )
+
     upcoming = sorted(
         (r for r in rows if r["status"] == "upcoming"),
-        key=lambda r: r["days_until_open"],
+        key=lambda r: r["days_until_open"] if r["days_until_open"] is not None else 99,
     )[:6]
-
+    
     return {
         "today": date.isoformat(ist_today()),
         "type": type,
@@ -239,13 +242,23 @@ async def run_turn(message: str, thread_id: str, ipo_type: str = "all"):
         log.exception("turn failed")
         yield sse("error", message=f"{type(e).__name__}: {e}")
 
-    log.info("run_turn done thread=%s ipo_type=%s streamed_any=%s", thread_id, ipo_type, streamed_any)
+    log.info(
+        "run_turn done thread=%s ipo_type=%s streamed_any=%s",
+        thread_id,
+        ipo_type,
+        streamed_any,
+    )
     yield sse("done")
 
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
-    log.info("POST /api/chat request thread_id=%s ipo_type=%s message_len=%s", req.thread_id, req.ipo_type, len(req.message or ""))
+    log.info(
+        "POST /api/chat request thread_id=%s ipo_type=%s message_len=%s",
+        req.thread_id,
+        req.ipo_type,
+        len(req.message or ""),
+    )
     return StreamingResponse(
         run_turn(req.message, req.thread_id, req.ipo_type),
         media_type="text/event-stream",
