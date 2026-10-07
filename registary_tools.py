@@ -264,7 +264,12 @@ def get_upcoming_ipos(ipo_type: str = "all") -> list[dict] | str:
     except Exception as e:
         log.exception("get_upcoming_ipos failed ipo_type=%s", ipo_type)
         return _fail(e)
-    rows.sort(key=lambda r: r["days_until_open"])
+    # rows.sort(key=lambda r: r["days_until_open"])
+    rows.sort(
+        key=lambda r: (
+            r["days_until_open"] if r["days_until_open"] is not None else 999
+        )
+    )
     return rows or f"No upcoming {_word(ipo_type)}IPOs are listed right now."
 
 
